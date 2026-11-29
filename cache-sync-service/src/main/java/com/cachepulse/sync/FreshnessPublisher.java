@@ -72,7 +72,7 @@ public class FreshnessPublisher {
             long now = clock.getAsLong();
             Set<Integer> assigned = heartbeat.assignedPartitions();
             InstanceFreshness mine = new InstanceFreshness(instance, signalState, groups.loadedVersion(),
-                    assigned == null ? List.of() : List.copyOf(assigned),
+                    assigned == null ? List.of() : List.copyOf(new java.util.TreeSet<>(assigned)),
                     assigned == null ? 0 : heartbeat.expectedPartitions(), now + ttl.toMillis());
             redis.opsForHash().put(CacheKeys.FRESHNESS_INSTANCES, instance, json.writeValueAsString(mine));
             redis.expire(CacheKeys.FRESHNESS_INSTANCES, INSTANCES_TTL);
