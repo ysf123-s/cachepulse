@@ -42,9 +42,11 @@ import java.util.stream.IntStream;
  * 心跳在所在批次确认后才记录，说明该分区在它之前的事件都已处理完。
  *
  * <p>写入成功但心跳迟迟不回来，说明链路中断或积压，缓存可能还是旧值，此时查询绕过缓存直接读库；
- * 心跳追上后，积压的失效也已执行，自动恢复使用缓存。写心跳本身失败多半是数据库故障，此时继续使用缓存。
- * 按单实例消费全部分区设计：expected-partitions 个分区都要收到心跳才算追上；分区被其他实例接管后，
- * 本实例记录的该分区心跳会过期并触发降级。多实例部署需把 expected-partitions 设为 0。</p>
+ * 心跳追上后，积压的失效也已执行，自动恢复使用缓存。写心跳失败时也绕过缓存。</p>
+ *
+ * <p>多个实例用同一个消费组分摊分区：每个实例只对自己分到的分区负责（{@link PartitionAssignments}），
+ * 分到的分区都收到心跳才算追上；还不知道分到哪些时，按 expected-partitions 个分区等待。
+ * 同一时间只有拿到 {@link HeartbeatWriterLock} 的实例写心跳，其余实例只消费心跳。</p>
  *
  * <p>心跳还用来发现消息丢失（而不只是延迟）：每次 UPDATE 的前镜像是该行上一次写入的值，与上次处理到的值不同，
  * 说明中间有心跳没有被处理，同一分区同一时段的业务变更也一样，例如消费位点被拨到最新、Canal 位点被重置。
@@ -72,7 +74,8 @@ public class CdcHeartbeatMonitor implements CacheFreshness {
      */
     public record Status(State state, boolean cacheBypassed, long staleAfterMs, Long lastWriteAgeMs,
                          String lastWriteError, Map<Integer, Long> partitionAgeMs, List<Integer> uncoveredPartitions,
-                         LossDetection lossDetection, long lossEvents, Loss lastLoss) {
+                         LossDetection lossDetection, long lossEvents, Loss lastLoss,
+                         List<Integer> assignedPartitions, boolean heartbeatWriter) {
     }
 
     /** 心跳链基线：心跳行 id → 最近处理到的 beat_ms。属于组件保留的 cachepulse: 命名空间。 */
@@ -123,6 +126,10 @@ public class CdcHeartbeatMonitor implements CacheFreshness {
     private final Map<Integer, Long> lastBeatByPartition = new ConcurrentHashMap<>();
     private final RedisTemplate<String, String> redis;
     private final String chainKey;
+    /** null：单写入者（单元测试、没有 Redis），每次都写。 */
+    private final HeartbeatWriterLock writerLock;
+    /** null：不知道分到哪些分区，按 expected-partitions 处理。 */
+    private final PartitionAssignments assignments;
     private final Counter lossCounter;
     private final AtomicLong lossEvents = new AtomicLong();
     private volatile boolean chainUnavailable;
@@ -140,9 +147,15 @@ public class CdcHeartbeatMonitor implements CacheFreshness {
                                @Value("${canal.heartbeat.interval-ms:1000}") long intervalMs,
                                @Value("${canal.heartbeat.stale-after-ms:3000}") long staleAfterMs,
                                @Value("${canal.heartbeat.expected-partitions:0}") int expectedPartitions,
-                               DataSource dataSource, RedisTemplate<String, String> redis, MeterRegistry registry) {
+                               DataSource dataSource, RedisTemplate<String, String> redis, MeterRegistry registry,
+                               PartitionAssignments assignments,
+                               @Value("${spring.application.name}:${server.port:0}") String instance,
+                               @Value("${canal.heartbeat.writer-lock-ms:0}") long writerLockMs) {
         this(enabled, table, rows, intervalMs, staleAfterMs, expectedPartitions, timedJdbc(dataSource, staleAfterMs),
-                System::currentTimeMillis, registry, redis, CHAIN_KEY);
+                System::currentTimeMillis, registry, redis, CHAIN_KEY,
+                enabled && redis != null ? new HeartbeatWriterLock(redis, CacheKeys.HEARTBEAT_WRITER, instance,
+                        writerLockMs > 0 ? writerLockMs : 2 * intervalMs) : null,
+                assignments);
     }
 
     CdcHeartbeatMonitor(boolean enabled, String table, int rows, long intervalMs, long staleAfterMs,
@@ -153,6 +166,14 @@ public class CdcHeartbeatMonitor implements CacheFreshness {
     CdcHeartbeatMonitor(boolean enabled, String table, int rows, long intervalMs, long staleAfterMs,
                         int expectedPartitions, JdbcTemplate jdbc, LongSupplier clock, MeterRegistry registry,
                         RedisTemplate<String, String> redis, String chainKey) {
+        this(enabled, table, rows, intervalMs, staleAfterMs, expectedPartitions, jdbc, clock, registry, redis, chainKey,
+                null, null);
+    }
+
+    CdcHeartbeatMonitor(boolean enabled, String table, int rows, long intervalMs, long staleAfterMs,
+                        int expectedPartitions, JdbcTemplate jdbc, LongSupplier clock, MeterRegistry registry,
+                        RedisTemplate<String, String> redis, String chainKey, HeartbeatWriterLock writerLock,
+                        PartitionAssignments assignments) {
         if (!TABLE_NAME.matcher(table).matches()) {
             throw new IllegalArgumentException("Invalid heartbeat table name: " + table);
         }
@@ -169,6 +190,8 @@ public class CdcHeartbeatMonitor implements CacheFreshness {
         this.clock = clock;
         this.redis = redis;
         this.chainKey = chainKey;
+        this.writerLock = writerLock;
+        this.assignments = assignments;
         if (registry != null) {
             Gauge.builder("canal.heartbeat.age.ms", this, CdcHeartbeatMonitor::maxAgeMs)
                     .description("Age of the oldest per-partition heartbeat processed; -1 before any heartbeat")
@@ -212,10 +235,34 @@ public class CdcHeartbeatMonitor implements CacheFreshness {
         if (scheduler != null) {
             scheduler.shutdownNow();
         }
+        if (writerLock != null) {
+            writerLock.release();
+        }
     }
 
     void beat() {
         long now = clock.getAsLong();
+        if (writerLock != null) {
+            boolean writer;
+            try {
+                writer = writerLock.tryAcquire();
+            } catch (RuntimeException e) {
+                // 拿不到锁就不知道有没有实例在写，按写心跳失败处理：超过 stale-after-ms 后绕过缓存
+                lastWriteError = "Heartbeat writer lock unavailable: " + e.getClass().getSimpleName() + ": " + e.getMessage();
+                logTransition();
+                return;
+            }
+            if (!writer) {
+                // 别的实例在写同一批心跳行：本实例只消费，按收到的心跳判断自己分到的分区
+                if (firstWriteAt < 0) {
+                    firstWriteAt = now;
+                }
+                lastWriteAt = now;
+                lastWriteError = null;
+                logTransition();
+                return;
+            }
+        }
         try {
             if (jdbc.update("UPDATE " + table + " SET beat_ms = ? WHERE id BETWEEN ? AND ?", now, firstId, firstId + rows - 1) < rows) {
                 Object[] args = new Object[rows * 2];
@@ -342,6 +389,27 @@ public class CdcHeartbeatMonitor implements CacheFreshness {
         if (now - lastWriteAt > staleAfterMs) {
             return State.WRITE_FAILING;
         }
+        Set<Integer> assigned = assignedPartitions();
+        if (assigned != null) {
+            // 只对本实例分到的分区负责。一个都没分到（刚启动、正在重新分配）时不能说缓存可用；
+            // 新分到的分区收到心跳之前也不算追上，宁可绕过缓存，也不读旧值。
+            if (assigned.isEmpty()) {
+                return State.STARTING;
+            }
+            boolean unseen = false;
+            for (int partition : assigned) {
+                Long beat = lastBeatByPartition.get(partition);
+                if (beat == null) {
+                    unseen = true;
+                } else if (now - beat > staleAfterMs) {
+                    return State.STALE;
+                }
+            }
+            if (unseen) {
+                return now - firstWriteAt > staleAfterMs ? State.STALE : State.STARTING;
+            }
+            return State.FRESH;
+        }
         // 每个分区都要用心跳证明自己追上了；分区数未知时只看收到过心跳的分区。
         if (lastBeatByPartition.isEmpty() || !uncoveredPartitions().isEmpty()) {
             return now - firstWriteAt > staleAfterMs ? State.STALE : State.STARTING;
@@ -363,11 +431,37 @@ public class CdcHeartbeatMonitor implements CacheFreshness {
 
     public Status status() {
         long now = clock.getAsLong();
+        Set<Integer> assigned = assignedPartitions();
         Map<Integer, Long> ages = new TreeMap<>();
-        lastBeatByPartition.forEach((partition, beat) -> ages.put(partition, Math.max(0, now - beat)));
+        lastBeatByPartition.forEach((partition, beat) -> {
+            if (assigned == null || assigned.contains(partition)) {
+                ages.put(partition, Math.max(0, now - beat));
+            }
+        });
         return new Status(state(), !cacheUsable(), staleAfterMs,
                 lastWriteAt < 0 ? null : Math.max(0, now - lastWriteAt), lastWriteError, ages, uncoveredPartitions(),
-                lossDetection(), lossEvents.get(), lastLoss);
+                lossDetection(), lossEvents.get(), lastLoss,
+                assigned == null ? null : List.copyOf(assigned), isWriter());
+    }
+
+    /** 多实例协调（写入锁、新鲜度合并）是否开启：心跳开启且有 Redis。 */
+    public boolean coordinated() {
+        return enabled && writerLock != null;
+    }
+
+    /** 本实例是不是心跳写入者。没有写入锁时只有自己，总是写入者。 */
+    public boolean isWriter() {
+        return writerLock == null || writerLock.held();
+    }
+
+    /** 本实例分到的分区；不知道时返回 null。 */
+    public Set<Integer> assignedPartitions() {
+        return assignments == null ? null : assignments.current();
+    }
+
+    /** 配置的分区总数（canal.heartbeat.expected-partitions），0 表示不知道。 */
+    public int expectedPartitions() {
+        return expectedPartitions;
     }
 
     private LossDetection lossDetection() {
@@ -377,8 +471,12 @@ public class CdcHeartbeatMonitor implements CacheFreshness {
         return chainUnavailable ? LossDetection.UNAVAILABLE : LossDetection.ON;
     }
 
-    /** FlatMessage 模式下事件不带分区号，无法判断覆盖情况。 */
+    /** 知道分到哪些分区时只看这些；FlatMessage 模式下事件不带分区号，无法判断覆盖情况。 */
     private List<Integer> uncoveredPartitions() {
+        Set<Integer> assigned = assignedPartitions();
+        if (assigned != null) {
+            return assigned.stream().filter(p -> !lastBeatByPartition.containsKey(p)).toList();
+        }
         if (lastBeatByPartition.containsKey(UNKNOWN_PARTITION)) {
             return List.of();
         }
@@ -387,7 +485,10 @@ public class CdcHeartbeatMonitor implements CacheFreshness {
 
     private double maxAgeMs() {
         long now = clock.getAsLong();
-        return lastBeatByPartition.values().stream().mapToLong(beat -> now - beat).max().orElse(-1);
+        Set<Integer> assigned = assignedPartitions();
+        return lastBeatByPartition.entrySet().stream()
+                .filter(entry -> assigned == null || assigned.contains(entry.getKey()))
+                .mapToLong(entry -> now - entry.getValue()).max().orElse(-1);
     }
 
     private void logTransition() {

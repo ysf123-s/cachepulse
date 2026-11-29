@@ -16,6 +16,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -70,6 +72,16 @@ class RetryableKafkaCanalConnector extends KafkaCanalConnector {
             batchStartOffsets.putIfAbsent(new TopicPartition(record.topic(), record.partition()), record.offset());
         }
         return records;
+    }
+
+    /** 当前分到的分区号。KafkaConsumer 不能跨线程调用，只能在 poll 的那个线程里调。 */
+    Set<Integer> assignedPartitions() {
+        KafkaConsumer<?, ?> consumer = flatMessage ? kafkaConsumer2 : kafkaConsumer;
+        Set<Integer> partitions = new TreeSet<>();
+        for (TopicPartition assigned : consumer.assignment()) {
+            partitions.add(assigned.partition());
+        }
+        return partitions;
     }
 
     @Override

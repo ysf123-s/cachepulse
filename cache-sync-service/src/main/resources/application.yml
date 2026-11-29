@@ -63,16 +63,20 @@ canal:
     # 原项目用 1～24 行，CachePulse 用 1001～1024，两边各写各的行
     first-id: 1001
     rows: 24
-    # 第一阶段单实例消费全部分区（设计文档第 6.11 节）
+    # 分区总数。各实例只对自己分到的分区负责；还不知道分到哪些时，按这个数等待
     expected-partitions: ${canal.mq.kafka.partition-count}
     interval-ms: 1000
     stale-after-ms: 3000
+    # 多个实例时只有拿到 Redis 锁的实例写心跳；锁每次写心跳前续期，持有者停了这么久以后别人接手。0 表示两倍 interval-ms
+    writer-lock-ms: 0
   mq:
     kafka:
       servers: ${KAFKA_BOOTSTRAP:127.0.0.1:9092}
       topic: example
       group-id: cachepulse-cache-sync
       partition-count: 6
+      # 本实例的消费线程数，0 表示每个分区一个。两个实例分摊 6 个分区时各设 3
+      consumer-threads: ${CANAL_CONSUMER_THREADS:0}
       batch-size: 500
       poll-timeout-ms: 50
       flat-message: false
@@ -86,8 +90,9 @@ cachepulse:
   registry:
     refresh-ms: 2000
   # 零入侵接入的规则写在 Nacos 的 cache-sync-service.yaml（cachepulse.rules）；这里是删完以后隔多久再删一次，
-  # 0 关闭（docs/design/zero-intrusion.md）
+  # 0 关闭（docs/design/zero-intrusion.md）。待删的键存在 Redis 里，各实例每隔 delete-again-poll-ms 取到点的删掉
   delete-again-ms: 1000
+  delete-again-poll-ms: 100
 
 # 日志默认带应用名和 [traceId-spanId]（Spring Boot 3.5 的 logging.pattern.correlation），按天滚动
 logging:

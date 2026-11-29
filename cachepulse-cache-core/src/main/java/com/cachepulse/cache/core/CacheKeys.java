@@ -9,6 +9,12 @@ public final class CacheKeys {
     public static final String BLOOM_CHANNEL_PREFIX = RESERVED_PREFIX + "bloom:";
     public static final String DEAD_LETTERS = RESERVED_PREFIX + "dead-letters";
     public static final String HEARTBEAT_CHAIN = RESERVED_PREFIX + "heartbeat-chain";
+    /** 多个同步服务实例时，只有拿到这把锁的实例写心跳并合并新鲜度信号。值是持有者的实例名。 */
+    public static final String HEARTBEAT_WRITER = RESERVED_PREFIX + "heartbeat-writer";
+    /** 各同步服务实例自己的新鲜度：Hash，字段是实例名，值带分到的分区和过期时间。 */
+    public static final String FRESHNESS_INSTANCES = RESERVED_PREFIX + "freshness:instances";
+    /** 延迟双删待删的键：ZSET，分数是该删的时间（毫秒）。存在 Redis 里，实例重启、换实例都不丢。 */
+    public static final String DELETE_AGAIN = RESERVED_PREFIX + "delete-again";
     /** 不存在的行按空值缓存的秒数，管理页面展示用。 */
     public static final int NULL_CACHE_SECONDS = 30;
 

@@ -60,7 +60,7 @@ class PlainRuleRedisTest {
     void stringKeyWrittenByTheBusinessIsDeletedAndAStaleWriteBackIsDeletedAgain() {
         PlainKeyRules rules = new PlainKeyRules(List.of(
                 new PlainKeyRules.Rule("demo_db.inventory", List.of(base + "inventory::#id"))));
-        deleteAgain = new DelayedDeleter(redis, metrics, 500);
+        deleteAgain = new DelayedDeleter(redis, metrics, 500, 50, own("delete-again-queue"), System::currentTimeMillis);
         CanalCacheSyncService sync = new CanalCacheSyncService(mock(CanalConnectorWrapper.class), new BinlogParser(),
                 new FlatMessageBinlogParser(), mock(CacheGroups.class, CALLS_REAL_METHODS),
                 mock(VersionControllerWithLua.class), mock(BigKeyDetector.class), redis, new ObjectMapper(), metrics,

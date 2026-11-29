@@ -265,6 +265,91 @@ class CdcHeartbeatMonitorTest {
         verifyNoInteractions(redis);
     }
 
+    @Test
+    void onlyTheLockHolderWritesHeartbeatsAndTheOtherStaysFreshFromReceivedOnes() {
+        HeartbeatWriterLock lock = mock(HeartbeatWriterLock.class);
+        when(lock.tryAcquire()).thenReturn(false);
+        PartitionAssignments assignments = new PartitionAssignments();
+        assignments.report("consumer-1", java.util.Set.of(3, 4, 5));
+        CdcHeartbeatMonitor follower = coordinated(lock, assignments);
+
+        follower.beat();
+        follower.recordProcessed(List.of(heartbeat(3, now.get()), heartbeat(4, now.get()), heartbeat(5, now.get())));
+
+        verifyNoInteractions(jdbc);
+        assertThat(follower.state()).isEqualTo(State.FRESH);
+        assertThat(follower.status().assignedPartitions()).containsExactly(3, 4, 5);
+        assertThat(follower.status().heartbeatWriter()).isFalse();
+
+        when(lock.tryAcquire()).thenReturn(true);
+        when(lock.held()).thenReturn(true);
+        when(jdbc.update(startsWith("UPDATE cdc_heartbeat"), any(Object[].class))).thenReturn(3);
+        follower.beat();
+        verify(jdbc).update(startsWith("UPDATE cdc_heartbeat"), any(Object[].class));
+        assertThat(follower.status().heartbeatWriter()).isTrue();
+    }
+
+    @Test
+    void newlyAssignedPartitionBypassesCacheUntilItsHeartbeatArrives() {
+        HeartbeatWriterLock lock = mock(HeartbeatWriterLock.class);
+        when(lock.tryAcquire()).thenReturn(true);
+        when(jdbc.update(startsWith("UPDATE cdc_heartbeat"), any(Object[].class))).thenReturn(3);
+        PartitionAssignments assignments = new PartitionAssignments();
+        assignments.report("consumer-1", java.util.Set.of(0, 1));
+        CdcHeartbeatMonitor instance = coordinated(lock, assignments);
+        instance.beat();
+        instance.recordProcessed(List.of(heartbeat(0, now.get()), heartbeat(1, now.get())));
+        assertThat(instance.state()).isEqualTo(State.FRESH);
+
+        // 另一个实例挂了，它的分区 2 分了过来：这个分区收到心跳之前不能用缓存
+        assignments.report("consumer-1", java.util.Set.of(0, 1, 2));
+        assertThat(instance.state()).isEqualTo(State.STARTING);
+        assertThat(instance.status().uncoveredPartitions()).containsExactly(2);
+
+        now.addAndGet(200);
+        instance.recordProcessed(List.of(heartbeat(0, now.get()), heartbeat(1, now.get()), heartbeat(2, now.get())));
+        assertThat(instance.state()).isEqualTo(State.FRESH);
+
+        // 分区被收走后不再看它：分区 2 的心跳过期也不影响
+        assignments.report("consumer-1", java.util.Set.of(0, 1));
+        now.addAndGet(3_500);
+        instance.beat();
+        instance.recordProcessed(List.of(heartbeat(0, now.get()), heartbeat(1, now.get())));
+        assertThat(instance.state()).isEqualTo(State.FRESH);
+    }
+
+    @Test
+    void noAssignedPartitionMeansNotUsable() {
+        HeartbeatWriterLock lock = mock(HeartbeatWriterLock.class);
+        when(lock.tryAcquire()).thenReturn(false);
+        PartitionAssignments assignments = new PartitionAssignments();
+        assignments.report("consumer-1", java.util.Set.of());
+        CdcHeartbeatMonitor idle = coordinated(lock, assignments);
+
+        idle.beat();
+
+        assertThat(idle.state()).isEqualTo(State.STARTING);
+        assertThat(idle.cacheUsable()).isFalse();
+    }
+
+    @Test
+    void lockErrorCountsAsAFailingWrite() {
+        HeartbeatWriterLock lock = mock(HeartbeatWriterLock.class);
+        when(lock.tryAcquire()).thenThrow(new DataAccessResourceFailureException("Redis unavailable"));
+        CdcHeartbeatMonitor instance = coordinated(lock, new PartitionAssignments());
+
+        instance.beat();
+
+        assertThat(instance.state()).isEqualTo(State.WRITE_FAILING);
+        assertThat(instance.status().lastWriteError()).contains("writer lock");
+        verifyNoInteractions(jdbc);
+    }
+
+    private CdcHeartbeatMonitor coordinated(HeartbeatWriterLock lock, PartitionAssignments assignments) {
+        return new CdcHeartbeatMonitor(true, "cdc_heartbeat", 3, 1_000, 3_000, 6, jdbc, now::get, metrics,
+                redis, "test-chain", lock, assignments);
+    }
+
     private CdcHeartbeatMonitor chained(SimpleMeterRegistry registry) {
         return new CdcHeartbeatMonitor(true, "cdc_heartbeat", 3, 1_000, 3_000, 2, jdbc, now::get, registry,
                 redis, "test-chain");

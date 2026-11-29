@@ -9,6 +9,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -32,6 +33,13 @@ public class CanalConnectorWrapper {
 
     @Value("${canal.mq.kafka.partition-count:1}")
     private int partitionCount;
+
+    /**
+     * 本实例开几个消费线程，0 表示每个分区一个。开多个实例分摊分区时，各实例的线程数加起来等于分区数，
+     * Kafka 才会给每个实例分到差不多一样多的分区；线程比分区多时，多出来的线程分不到分区、空等。
+     */
+    @Value("${canal.mq.kafka.consumer-threads:0}")
+    private int consumerThreads;
 
     @Value("${canal.mq.kafka.batch-size:100}")
     private Integer batchSize;
@@ -88,7 +96,7 @@ public class CanalConnectorWrapper {
      * 需要启动的消费线程数。
      */
     public int getConsumerThreadCount() {
-        return Math.max(1, partitionCount);
+        return consumerThreads > 0 ? consumerThreads : Math.max(1, partitionCount);
     }
 
     public boolean isFlatMessageMode() {
@@ -118,6 +126,12 @@ public class CanalConnectorWrapper {
         public List<KafkaCanalRecord> getRecordsWithoutAck() {
             ensureConnected();
             return connector.getRecordsWithoutAck(pollTimeoutMs, TimeUnit.MILLISECONDS);
+        }
+
+        /** 这个消费者现在分到的分区号。必须在调用 poll 的同一个线程里调。 */
+        public Set<Integer> assignedPartitions() {
+            ensureConnected();
+            return connector.assignedPartitions();
         }
 
         public void ack() {

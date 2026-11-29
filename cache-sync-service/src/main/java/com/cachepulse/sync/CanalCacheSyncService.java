@@ -91,6 +91,8 @@ public class CanalCacheSyncService {
     private final PrimaryKeySink primaryKeys;
     private final PlainKeyRules plainRules;
     private final DelayedDeleter deleteAgain;
+    /** 各消费线程 poll 之后上报分到的分区，心跳和新鲜度只对这些分区负责。 */
+    private final PartitionAssignments assignments;
 
     private final Counter processedCounter;
     private final Counter failedCounter;
@@ -187,7 +189,6 @@ public class CanalCacheSyncService {
                 namespacePurger, heartbeat, primaryKeys, PlainKeyRules.none(), DelayedDeleter.disabled());
     }
 
-    @Autowired
     public CanalCacheSyncService(
             CanalConnectorWrapper canalConnector,
             BinlogParser binlogParser,
@@ -205,6 +206,31 @@ public class CanalCacheSyncService {
             PrimaryKeySink primaryKeys,
             PlainKeyRules plainRules,
             DelayedDeleter deleteAgain) {
+        this(canalConnector, binlogParser, flatMessageBinlogParser, cacheAnnotationProcessor, versionController,
+                bigKeyDetector, redisTemplate, objectMapper, meterRegistry, traceCollector, deadLetterStore,
+                namespacePurger, heartbeat, primaryKeys, plainRules, deleteAgain, new PartitionAssignments());
+    }
+
+    @Autowired
+    public CanalCacheSyncService(
+            CanalConnectorWrapper canalConnector,
+            BinlogParser binlogParser,
+            FlatMessageBinlogParser flatMessageBinlogParser,
+            CacheGroups cacheAnnotationProcessor,
+            VersionControllerWithLua versionController,
+            BigKeyDetector bigKeyDetector,
+            RedisTemplate<String, String> redisTemplate,
+            ObjectMapper objectMapper,
+            MeterRegistry meterRegistry,
+            TraceCollector traceCollector,
+            DeadLetterStore deadLetterStore,
+            CacheNamespacePurger namespacePurger,
+            CdcHeartbeatMonitor heartbeat,
+            PrimaryKeySink primaryKeys,
+            PlainKeyRules plainRules,
+            DelayedDeleter deleteAgain,
+            PartitionAssignments assignments) {
+        this.assignments = assignments;
         this.primaryKeys = primaryKeys;
         this.plainRules = plainRules;
         this.deleteAgain = deleteAgain;
@@ -308,6 +334,7 @@ public class CanalCacheSyncService {
             }
         } finally {
             if (consumer != null) {
+                assignments.remove(consumer);
                 consumer.close();
             }
         }
@@ -417,6 +444,8 @@ public class CanalCacheSyncService {
             List<KafkaCanalRecord> records = consumer.getRecordsWithoutAck();
             fetchCostNs = System.nanoTime() - tFetchStart;
             receiveEpochMs = System.currentTimeMillis();
+            // poll 里可能刚重新分配过分区；KafkaConsumer 只能在本线程里问。空批也要报，分区被收走时要马上停止负责。
+            assignments.report(consumer, consumer.assignedPartitions());
             if (records.isEmpty()) {
                 return false;
             }
