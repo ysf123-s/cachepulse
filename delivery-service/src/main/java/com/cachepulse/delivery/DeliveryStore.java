@@ -159,14 +159,19 @@ public class DeliveryStore {
     // --- Delivery Task Management ---
 
     public boolean createDeliveryTask(DeliveryTask task) {
+        return createDeliveryTask(task, null);
+    }
+
+    /** orderingKey 不为空时，同一个 key 的任务按 task_id 先后推，前一条没推完，后面的不领。 */
+    public boolean createDeliveryTask(DeliveryTask task, String orderingKey) {
         try {
             jdbc.update("INSERT INTO delivery_task (delivery_id,event_id,subscription_id,round_type,round_id,"
                             + "target_name,target_url,status,attempt_count,max_attempts,next_retry_at,"
-                            + "event_payload,subscription_snapshot) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            + "event_payload,subscription_snapshot,ordering_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     task.deliveryId(), task.eventId(), task.subscriptionId(), task.roundType(), task.roundId(),
                     task.targetName(), task.targetUrl(), task.status(), task.attemptCount(), task.maxAttempts(),
                     new java.sql.Timestamp(java.time.Instant.parse(task.nextRetryAt()).toEpochMilli()),
-                    task.eventPayload(), task.subscriptionSnapshot());
+                    task.eventPayload(), task.subscriptionSnapshot(), orderingKey);
             return true;
         } catch (DuplicateKeyException e) {
             // Already created for this event+subscription+round
@@ -226,6 +231,49 @@ public class DeliveryStore {
             if (updated > 0) {
                 DeliveryTask task = findDeliveryTask(id);
                 if (task != null) claimed.add(task);
+            }
+        }
+        return claimed;
+    }
+
+    /** 同一行前面还有没推完的任务时不领（ordering_key 为空的任务不排队）。 */
+    private static final String IN_ORDER = " AND (t.ordering_key IS NULL OR NOT EXISTS (SELECT 1 FROM delivery_task e "
+            + "WHERE e.ordering_key = t.ordering_key AND e.task_id < t.task_id "
+            + "AND e.status IN ('PENDING','RETRY_WAIT','IN_FLIGHT')))";
+
+    /** 现在有任务可领的接收端：到点的等待、重试任务，或者租约过期的任务。 */
+    public List<String> dueTargets() {
+        java.sql.Timestamp now = new java.sql.Timestamp(System.currentTimeMillis());
+        return jdbc.queryForList("SELECT DISTINCT target_name FROM delivery_task WHERE "
+                + "(status IN ('PENDING','RETRY_WAIT') AND next_retry_at <= ?) OR (status = 'IN_FLIGHT' AND lease_until < ?) "
+                + "ORDER BY target_name", String.class, now, now);
+    }
+
+    /**
+     * 只领这个接收端的任务，最多 limit 条：先领新任务，再领到点的重试，最后领租约过期的（推的实例挂了）。
+     * 重试排在新任务后面，一个接收端积压的重试不会挤掉它自己的新推送；按接收端分开领，别的接收端不用排在它后面。
+     */
+    public List<DeliveryTask> claimTasksForTarget(String owner, String target, int limit, int leaseSeconds) {
+        if (limit <= 0) return List.of();
+        java.sql.Timestamp now = new java.sql.Timestamp(System.currentTimeMillis());
+        java.sql.Timestamp leaseUntil = new java.sql.Timestamp(System.currentTimeMillis() + leaseSeconds * 1000L);
+        List<DeliveryTask> claimed = new java.util.ArrayList<>();
+        String[][] passes = {
+                {"t.status = 'PENDING' AND t.next_retry_at <= ?", "status = 'PENDING' AND next_retry_at <= ?"},
+                {"t.status = 'RETRY_WAIT' AND t.next_retry_at <= ?", "status = 'RETRY_WAIT' AND next_retry_at <= ?"},
+                {"t.status = 'IN_FLIGHT' AND t.lease_until < ?", "status = 'IN_FLIGHT' AND lease_until < ?"}};
+        for (String[] pass : passes) {
+            if (claimed.size() >= limit) break;
+            List<Long> ids = jdbc.queryForList("SELECT t.task_id FROM delivery_task t WHERE t.target_name = ? AND "
+                    + pass[0] + IN_ORDER + " ORDER BY t.task_id ASC LIMIT ?", Long.class, target, now, limit - claimed.size());
+            for (Long id : ids) {
+                String claimToken = owner + ":" + java.util.UUID.randomUUID();
+                int updated = jdbc.update("UPDATE delivery_task SET status='IN_FLIGHT', lease_owner=?, lease_until=?, "
+                        + "updated_at=? WHERE task_id=? AND " + pass[1], claimToken, leaseUntil, now, id, now);
+                if (updated > 0) {
+                    DeliveryTask task = findDeliveryTask(id);
+                    if (task != null) claimed.add(task);
+                }
             }
         }
         return claimed;

@@ -29,11 +29,34 @@ public class PlatformProperties {
     private int maxAttempts = 3;
     private int leaseSeconds = 30;
     private int backoffInitialSeconds = 5;
+    private Dispatch dispatch = new Dispatch();
 
     @Data
     public static class TargetConfig {
         private String url;
         private int timeoutMs = 5000;
+        /** 这个接收端同时最多推几条，0 表示用 platform.dispatch.max-concurrency-per-target。 */
+        private int maxConcurrency = 0;
+    }
+
+    /** 投递发送（docs/design/ha-and-isolation.md 第 2 节）：多线程发送，每个接收端限名额，接收端一直失败时熔断。 */
+    @Data
+    public static class Dispatch {
+        /** 发送线程数，所有接收端共用。 */
+        private int sendThreads = 8;
+        /** 每个接收端同时最多推几条：慢的接收端最多占这么多线程，其余线程留给别的接收端。 */
+        private int maxConcurrencyPerTarget = 2;
+        /** 一个接收端最近这么多次推送全部失败（超时、连不上、5xx、429）就熔断。 */
+        private int breakerFailures = 5;
+        /** 熔断后停推多久，然后先放 1 条试，成功就恢复。 */
+        private int breakerOpenSeconds = 30;
+    }
+
+    /** 这个接收端同时最多推几条。 */
+    public int maxConcurrency(String target) {
+        TargetConfig config = targets == null ? null : targets.get(target);
+        int own = config == null ? 0 : config.getMaxConcurrency();
+        return Math.max(1, own > 0 ? own : dispatch.getMaxConcurrencyPerTarget());
     }
 
     public void validate(boolean flatMessage, String cacheGroup) {
@@ -62,6 +85,13 @@ public class PlatformProperties {
         if (maxAttempts < 1 || maxAttempts > 10 || leaseSeconds < 10 || leaseSeconds > 300
                 || backoffInitialSeconds < 1 || backoffInitialSeconds > 60) {
             throw new IllegalArgumentException("Invalid delivery limits: attempts 1-10, lease 10-300s, backoff 1-60s required");
+        }
+        if (dispatch == null || dispatch.getSendThreads() < 1 || dispatch.getSendThreads() > 64
+                || dispatch.getMaxConcurrencyPerTarget() < 1 || dispatch.getMaxConcurrencyPerTarget() > 64
+                || dispatch.getBreakerFailures() < 1 || dispatch.getBreakerFailures() > 100
+                || dispatch.getBreakerOpenSeconds() < 1 || dispatch.getBreakerOpenSeconds() > 3600) {
+            throw new IllegalArgumentException("Invalid dispatch limits: threads 1-64, per-target 1-64, "
+                    + "breaker failures 1-100, open 1-3600s required");
         }
         if (targets != null) {
             targets.forEach((name, cfg) -> {

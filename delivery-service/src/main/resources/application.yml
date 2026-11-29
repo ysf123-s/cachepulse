@@ -59,6 +59,14 @@ platform:
   max-attempts: 3
   lease-seconds: 30
   backoff-initial-seconds: 5
+  # 多久领一次任务（毫秒）
+  dispatch-delay-ms: 200
+  # 推送隔离（docs/design/ha-and-isolation.md 第 2 节）：发送线程共用，每个接收端限名额，一直失败时熔断
+  dispatch:
+    send-threads: 8
+    max-concurrency-per-target: 2
+    breaker-failures: 5
+    breaker-open-seconds: 30
   enabled-examples: [stockout]
   targets:
     demo-webhook:

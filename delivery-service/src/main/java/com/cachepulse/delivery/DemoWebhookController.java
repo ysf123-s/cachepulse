@@ -71,6 +71,14 @@ public class DemoWebhookController {
                 }
                 return ResponseEntity.ok(Map.of("status", "delayed", "deliveryId", deliveryId));
             }
+            case "SLOW", "SLOW_3S" -> {
+                // 慢但能成功：在 5 秒超时以内回 200，用来测一个慢接收端会不会拖住别的接收端
+                try {
+                    Thread.sleep(3000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             case "FAIL_ONCE" -> {
                 if (failCounter.incrementAndGet() == 1) {
                     return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)

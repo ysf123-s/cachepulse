@@ -40,10 +40,14 @@ CREATE TABLE IF NOT EXISTS delivery_task (
     last_error VARCHAR(1024),
     event_payload LONGTEXT NOT NULL,
     subscription_snapshot LONGTEXT NOT NULL,
+    -- 同一订阅、同一行的推送按顺序：前一条没推完（等待、重试中、正在推），后面的不领。重放任务为空，不排队
+    ordering_key CHAR(64) NULL,
     created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     UNIQUE KEY uk_event_sub_round (event_id, subscription_id, round_id),
     INDEX idx_task_claim (status, next_retry_at),
+    INDEX idx_task_target_claim (target_name, status, next_retry_at),
+    INDEX idx_task_order (ordering_key),
     INDEX idx_task_event (event_id),
     INDEX idx_task_sub (subscription_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

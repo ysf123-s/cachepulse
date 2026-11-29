@@ -142,9 +142,11 @@ public class DeliveryConsumer implements AutoCloseable {
                         if (schema == null) { continue; }
                         String eventId;
                         String sourceRowKey;
+                        String rowKey;
                         try {
                             Map<String, Object> current = event.getAfterData() == null ? event.getBeforeData() : event.getAfterData();
                             String key = primaryKey(current, schema);
+                            rowKey = schema.database() + "." + schema.table() + ":" + key;
                             String beforeKey = event.getBeforeData() == null ? null : primaryKey(event.getBeforeData(), schema);
                             eventId = EventIdentity.of(properties.getSourceId(), record, event);
                             sourceRowKey = EventIdentity.sourceRowKey(properties.getSourceId(), event, key, beforeKey);
@@ -159,7 +161,7 @@ public class DeliveryConsumer implements AutoCloseable {
                         created++;
                         List<EventSubscription> subscriptions = subscriptionsByTable.computeIfAbsent(schema.table(),
                                 table -> store.findEnabledSubscriptions(properties.getSourceId(), schema.database(), table));
-                        Created result = createTasks(record, eventId, event, subscriptions);
+                        Created result = createTasks(record, eventId, event, subscriptions, rowKey);
                         tasks += result.tasks();
                         rejected += result.rejected();
                     }
@@ -172,7 +174,7 @@ public class DeliveryConsumer implements AutoCloseable {
     private record Created(int tasks, int rejected) { }
 
     private Created createTasks(KafkaCanalRecord record, String eventId, BinlogEvent event,
-                                List<EventSubscription> subscriptions) {
+                                List<EventSubscription> subscriptions, String rowKey) {
         int created = 0, rejected = 0;
         String payload = null;
         for (EventSubscription sub : subscriptions) {
@@ -190,7 +192,9 @@ public class DeliveryConsumer implements AutoCloseable {
                 String deliveryId = EventIdentity.hash("delivery:" + eventId + ":" + sub.subscriptionId() + ":INITIAL");
                 if (store.createDeliveryTask(new DeliveryTask(0L, deliveryId, eventId, sub.subscriptionId(), "INITIAL", "INITIAL",
                         sub.targetName(), target.getUrl(), "PENDING", 0, properties.getMaxAttempts(), null, null,
-                        now, null, payload, store.encode(sub), now, now))) {
+                        now, null, payload, store.encode(sub), now, now),
+                        // 同一订阅、同一行的改动按顺序推：发送是多线程的，不排队的话后改的可能先到
+                        EventIdentity.hash("order:" + sub.subscriptionId() + ":" + rowKey))) {
                     created++;
                 }
             } catch (IllegalArgumentException | DateTimeException e) {
