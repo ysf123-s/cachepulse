@@ -67,4 +67,4 @@ cachepulse:
 ## 6. 验证
 
 - 单测：`PlainKeyRulesTest`、`PlainKeyRulesConfigFileTest`、`PlainRuleInvalidationTest`、`DelayedDeleterTest`；CI 用 Redis 6.2 跑 `PlainRuleRedisTest`，跳过时 CI 失败；`CanalCacheIntegrationTest` 用 Testcontainers 的 Redis 走一遍运行中的服务。
-- 线上实测：见 `docs/benchmarks.md` 第 11 节。
+- 线上实测（2026-11-29，提交 `e388883`）：用脚本模拟用 Spring Cache 缓存库存的老业务，只登记 `demo_db.inventory -> inventory::#id`。改库后 40 次全删掉，从 UPDATE 返回算 P50 9.0 ms、最大 27.9 ms；删完马上写回的旧值 10 次都在约 1 秒后被第二次删除清掉；晚 1.5 秒写回的 5 次都留了下来。详见 `docs/benchmarks.md` 第 11 节。

@@ -1,0 +1,31 @@
+{
+  "date": "2026-11-29",
+  "commit": "e388883",
+  "source": "records/cachepulse-zero-intrusion-20261129/verify-plain.log, script records/cachepulse-deploy-20261124/verify-plain.py",
+  "setup": {
+    "rule": "demo_db.inventory -> inventory::#id (cachepulse.rules in Nacos cache-sync-service.yaml)",
+    "legacy_business": "the script writes string keys inventory::<id> into Redis DB 1 itself, as Spring Cache would; no Starter",
+    "starter_group_for_comparison": "demo_db.departments -> department:#id (registered by demo-user-service), the script writes the Hash itself",
+    "temporary_rows": {"inventory": 62, "departments": 3545},
+    "sql": "one long-lived mysql session; each UPDATE is followed by SELECT 'ok-n'; from_update_sent is an upper bound, from_update_returned a lower bound (docker exec relays output with some delay; once the key was already gone when the marker arrived)",
+    "delete_again_ms": 1000
+  },
+  "A_plain_rule_ms": {
+    "from_update_sent": {"count": 40, "min": 10.04, "p50": 16.32, "p90": 28.36, "p99": 34.47, "max": 34.47, "mean": 17.95},
+    "from_update_returned": {"count": 40, "min": 0.01, "p50": 8.98, "p90": 17.39, "p99": 27.89, "max": 27.89, "mean": 9.62},
+    "not_deleted_within_5s": 0
+  },
+  "B_starter_group_ms": {
+    "from_update_sent": {"count": 20, "min": 10.38, "p50": 24.95, "p90": 34.87, "p99": 39.73, "max": 39.73, "mean": 24.55},
+    "from_update_returned": {"count": 20, "min": 5.4, "p50": 16.24, "p90": 27.13, "p99": 30.53, "max": 30.53, "mean": 16.72},
+    "not_deleted_within_5s": 0
+  },
+  "C_write_back_right_after_delete": {
+    "removed_again_after_first_delete_ms": {"count": 10, "min": 992.65, "p50": 1000.37, "p90": 1003.73, "p99": 1005.54, "max": 1005.54, "mean": 1000.3},
+    "survived": 0
+  },
+  "D_write_back_1500ms_after_delete": {"rounds": 5, "survived": 5},
+  "cleanup_leftovers": {"inventory_rows": 0, "inventory_key": 0, "department_rows": 0, "department_key": 0},
+  "freshness_after": "FRESH",
+  "cache_sync_error_log_lines": 0
+}
