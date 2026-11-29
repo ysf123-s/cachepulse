@@ -15,12 +15,26 @@ public class CacheBrowseService {
     private static final DefaultRedisScript<List> SCAN_PAGE = new DefaultRedisScript<>("""
             return redis.call('SCAN', ARGV[1], 'MATCH', ARGV[2], 'COUNT', ARGV[3], 'TYPE', 'hash')
             """, List.class);
+    private static final DefaultRedisScript<List> SCAN_ANY_TYPE_PAGE = new DefaultRedisScript<>("""
+            return redis.call('SCAN', ARGV[1], 'MATCH', ARGV[2], 'COUNT', ARGV[3])
+            """, List.class);
     private final RedisTemplate<String, String> redis;
     public CacheBrowseService(RedisTemplate<String, String> redis) { this.redis = redis; }
 
     /** 扫描一批前缀下的 Hash key，不做过滤。 */
     public ScanPage scan(String prefix, String cursor, int count) {
-        List<?> result = redis.execute(SCAN_PAGE, List.of(), cursor, prefix + "*", String.valueOf(count));
+        return page(redis.execute(SCAN_PAGE, List.of(), cursor, prefix + "*", String.valueOf(count)));
+    }
+
+    /**
+     * 扫描一批前缀下任意类型的 key。零入侵规则的缓存是业务自己写的，多是字符串（docs/design/zero-intrusion.md）。
+     * 前缀只含字母、数字和 _ . - :，没有 glob 特殊字符，不用转义。
+     */
+    public ScanPage scanAnyType(String prefix, String cursor, int count) {
+        return page(redis.execute(SCAN_ANY_TYPE_PAGE, List.of(), cursor, prefix + "*", String.valueOf(count)));
+    }
+
+    private static ScanPage page(List<?> result) {
         return new ScanPage(result.get(0).toString(), ((List<?>) result.get(1)).stream().map(Object::toString).toList());
     }
 

@@ -42,6 +42,14 @@ public class CacheNamespacePurger {
         return deleted;
     }
 
+    /**
+     * 清掉一条零入侵规则前缀下的所有 key，不限类型（docs/design/zero-intrusion.md）。前缀以冒号结尾，
+     * 启动时已校验各条规则的前缀互不重叠，也不和保留前缀重叠。返回实际删除的 key 数，可重复执行。
+     */
+    public long purgePrefix(String prefix) {
+        return purgeAll(cursor -> browser.scanAnyType(prefix, cursor, SCAN_COUNT));
+    }
+
     private long purgeAll(Function<String, CacheBrowseService.ScanPage> scanner) {
         long deleted = 0;
         String cursor = "0";

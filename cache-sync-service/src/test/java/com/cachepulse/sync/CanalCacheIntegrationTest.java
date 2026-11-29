@@ -35,7 +35,11 @@ import static org.mockito.Mockito.when;
         "spring.cloud.nacos.discovery.enabled=false",
         "spring.cloud.nacos.config.enabled=false",
         "spring.autoconfigure.exclude=com.cachepulse.cache.starter.CachePulseCacheAutoConfiguration",
-        "canal.heartbeat.enabled=false"})
+        "canal.heartbeat.enabled=false",
+        // 本模块的测试在模块目录里跑，读不到仓库根目录的 config/nacos，零入侵规则在这里给出；
+        // 仓库里那份配置能读出同样的规则，见 PlainKeyRulesConfigFileTest
+        "cachepulse.rules[0].table=demo_db.inventory",
+        "cachepulse.rules[0].keys[0]=inventory::#id"})
 @Testcontainers(disabledWithoutDocker = true)
 class CanalCacheIntegrationTest {
 
@@ -78,7 +82,23 @@ class CanalCacheIntegrationTest {
         assertThat(groups.loadedVersion()).isEqualTo(version);
 
         // 清理测试 key 保证用例隔离
-        redisTemplate.delete(List.of("user:1", "user:2", "user:99", "department:1"));
+        redisTemplate.delete(List.of("user:1", "user:2", "user:99", "department:1", "inventory::7"));
+    }
+
+    @Autowired
+    private PlainKeyRules plainRules;
+
+    /** 零入侵规则从配置读到，运行中的同步服务删掉业务自己写的字符串缓存（docs/design/zero-intrusion.md）。 */
+    @Test
+    void plainRuleFromConfigurationDeletesAStringKeyWrittenByTheBusiness() {
+        assertThat(plainRules.views()).contains(new PlainKeyRules.View("demo_db.inventory", List.of("inventory::#id")));
+        redisTemplate.opsForValue().set("inventory::7", "{\"id\":7,\"availableQty\":5}");
+
+        syncService.handleEvent(PlainKeyRulesTest.event("inventory", EventType.UPDATE,
+                PlainKeyRulesTest.row("id", "7", "available_qty", "5"),
+                PlainKeyRulesTest.row("id", "7", "available_qty", "6")));
+
+        assertThat(redisTemplate.hasKey("inventory::7")).isFalse();
     }
 
     @Test

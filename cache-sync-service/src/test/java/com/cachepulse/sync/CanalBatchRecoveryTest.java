@@ -134,11 +134,15 @@ class CanalBatchRecoveryTest {
         when(consumer.getRecordsWithoutAck()).thenReturn(List.of(
                 recordOf(malformedEntry(), rowEntry(CanalEntry.EventType.INSERT, column("id", "1")))));
         when(redis.delete("user:1")).thenReturn(true);
+        when(redis.execute(any(RedisScript.class), eq(List.of()), any(Object[].class)))
+                .thenReturn(List.of("0", List.of("user:9")));
 
         assertThat(service.processBatch(consumer)).isTrue();
 
+        // 进了死信的那条不知道该删哪个键：写死信之前把这张表的分组整组清掉（docs/design/zero-intrusion.md 第 4 节）
         var order = inOrder(redis, consumer);
         order.verify(redis).delete("user:1");
+        order.verify(redis).unlink(List.of("user:9"));
         order.verify(redis).execute(any(RedisScript.class), eq(List.of(DeadLetterStore.STREAM_KEY)), any(Object[].class));
         order.verify(consumer).ack();
         assertThat(deadLettered("MALFORMED_ENTRY")).isEqualTo(1);
@@ -151,11 +155,15 @@ class CanalBatchRecoveryTest {
                 rowEntry(CanalEntry.EventType.UPDATE, column("name", "no id")),
                 rowEntry(CanalEntry.EventType.UPDATE, column("id", "2")))));
         when(redis.delete("user:2")).thenReturn(true);
+        when(redis.execute(any(RedisScript.class), eq(List.of()), any(Object[].class)))
+                .thenReturn(List.of("0", List.of("user:9")));
 
         assertThat(service.processBatch(consumer)).isTrue();
 
-        verify(redis).delete("user:2");
-        verify(consumer).ack();
+        var order = inOrder(redis, consumer);
+        order.verify(redis).delete("user:2");
+        order.verify(redis).unlink(List.of("user:9"));
+        order.verify(consumer).ack();
         assertThat(deadLettered("MISSING_PRIMARY_KEY")).isEqualTo(1);
     }
 

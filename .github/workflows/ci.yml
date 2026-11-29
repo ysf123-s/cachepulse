@@ -9,7 +9,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # 和 Instabox 上的版本一致（6.2）。cache-sync-service 的 22 项 Redis 测试只用 DB 15。
+    # 和 Instabox 上的版本一致（6.2）。cache-sync-service 的 24 项 Redis 测试只用 DB 15。
     services:
       redis:
         image: redis:6.2
@@ -44,7 +44,7 @@ jobs:
           import glob, sys
           import xml.etree.ElementTree as ET
           classes = ['CacheBrowseRedisTest', 'CacheFillRedisTest', 'CacheIndexRedisTest', 'HeartbeatChainRedisTest',
-                     'CanalCacheIntegrationTest', 'RecoveryMysqlTest', 'ArchiveKeySearchMysqlTest']
+                     'CanalCacheIntegrationTest', 'RecoveryMysqlTest', 'ArchiveKeySearchMysqlTest', 'PlainRuleRedisTest']
           bad = []
           for name in classes:
               files = glob.glob(f'**/target/surefire-reports/TEST-*.{name}.xml', recursive=True)

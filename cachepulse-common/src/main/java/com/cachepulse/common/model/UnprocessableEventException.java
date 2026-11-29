@@ -11,7 +11,9 @@ public class UnprocessableEventException extends IllegalArgumentException {
     public enum Reason {
         MALFORMED_ENTRY,
         UNKNOWN_EVENT_TYPE,
-        MISSING_PRIMARY_KEY
+        MISSING_PRIMARY_KEY,
+        /** 零入侵规则拼缓存键要用的列不在行镜像里（docs/design/zero-intrusion.md）。 */
+        MISSING_KEY_COLUMN
     }
 
     private final Reason reason;

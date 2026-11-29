@@ -190,10 +190,11 @@ class CanalCacheSyncServiceRecoveryTest {
         Method method = CanalCacheSyncService.class.getDeclaredMethod(
                 "processEvents",
                 List.class,
-                List.class
+                List.class,
+                java.util.Set.class
         );
         method.setAccessible(true);
-        method.invoke(service, events, new java.util.ArrayList<BinlogEvent>());
+        method.invoke(service, events, new java.util.ArrayList<BinlogEvent>(), new java.util.LinkedHashSet<>());
     }
 
     private BinlogEvent event(String id, long position) {

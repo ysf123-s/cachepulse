@@ -85,6 +85,9 @@ cachepulse:
     ttl-ms: 3000
   registry:
     refresh-ms: 2000
+  # 零入侵接入的规则写在 Nacos 的 cache-sync-service.yaml（cachepulse.rules）；这里是删完以后隔多久再删一次，
+  # 0 关闭（docs/design/zero-intrusion.md）
+  delete-again-ms: 1000
 
 # 日志默认带应用名和 [traceId-spanId]（Spring Boot 3.5 的 logging.pattern.correlation），按天滚动
 logging:

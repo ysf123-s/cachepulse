@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
+import org.springframework.core.env.Environment;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
@@ -19,5 +20,11 @@ public class CacheSyncApplication {
     @Bean
     public GroupRegistry groupRegistry(StringRedisTemplate redis, ObjectMapper json) {
         return new GroupRegistry(redis, json);
+    }
+
+    /** 零入侵接入的删缓存规则，启动时从配置读一次（docs/design/zero-intrusion.md）。 */
+    @Bean
+    public PlainKeyRules plainKeyRules(Environment environment) {
+        return PlainKeyRules.from(environment);
     }
 }

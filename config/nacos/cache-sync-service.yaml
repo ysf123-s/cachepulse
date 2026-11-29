@@ -6,3 +6,11 @@ canal:
 cachepulse:
   registry:
     refresh-ms: 2000
+  # 零入侵接入（docs/design/zero-intrusion.md）：业务自己读写缓存，这里只登记表和键名，按 binlog 删。
+  # 不写 keys 时用默认键名 cache:库名:表名:#id。规则在同步服务启动时读一次，改了要重启同步服务。
+  delete-again-ms: 1000
+  rules:
+    # 演示规则：库存表的缓存按 Spring Cache 默认的 缓存名::主键 删。库存服务自己不读缓存，
+    # 线上用脚本模拟一个这样写缓存的老业务来验证（docs/benchmarks.md 第 11 节）。
+    - table: demo_db.inventory
+      keys: [ "inventory::#id" ]

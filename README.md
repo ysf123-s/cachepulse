@@ -15,7 +15,7 @@ Instabox 上各服务的行为和提交 `0a997e4` 一致：归档、投递 2026-
 | 模块 | 端口 | 内容 |
 | --- | --- | --- |
 | `gateway` | 18090 | 唯一入口：路由、登录换令牌、JWT 校验、身份透传、路由熔断、公开接口限流、两个管理页面 |
-| `cache-sync-service` | 18091 | 消费 binlog 删缓存、心跳与丢失检测、发布新鲜度信号和新增主键（第一阶段单实例） |
+| `cache-sync-service` | 18091 | 消费 binlog 删缓存（Starter 分组和零入侵规则）、心跳与丢失检测、发布新鲜度信号和新增主键（第一阶段单实例） |
 | `archive-service` | 18092 | 归档变更、表结构快照、生成回滚 SQL；内部接口 `GET /internal/events/{eventId}` |
 | `delivery-service` | 18093 | 自己的消费组匹配订阅、生成投递任务、投递、重试；重放经 OpenFeign 取历史事件 |
 | `demo-user-service` | 18094 | 演示"读缓存"的接入方：用户、部门 |
@@ -23,6 +23,17 @@ Instabox 上各服务的行为和提交 `0a997e4` 一致：归档、投递 2026-
 | `cachepulse-spring-boot-starter` | — | 接入组件：查询回填、防旧值回填、查库限流、Redis 熔断、布隆过滤器、分组注册 |
 | `cachepulse-framework` | — | 公共框架：统一错误响应、Feign 默认配置、内部令牌、traceId |
 | `cachepulse-common`、`cachepulse-cache-core` | — | 事件模型、解析器、Canal 连接；缓存协议（`@AutoCache`、key 布局、注册表、新鲜度信号） |
+
+## 两种接入
+
+| | 只登记规则（零入侵） | 接入 Starter |
+| --- | --- | --- |
+| 业务代码 | 不改 | 依赖、`@AutoCache`、加载器、查询入口 |
+| 改库后删缓存 | 有 | 有 |
+| 删前查到旧值、删后写回 | 延迟双删挡掉大部分 | 令牌拦住 |
+| 同步链路落后时绕过缓存 | 没有 | 有 |
+
+零入侵规则写在 Nacos 的 `cache-sync-service.yaml`（`cachepulse.rules`）：列出 `库名.表名`，照业务现有的键名写，比如 Spring Cache 默认的 `inventory::#id`；不写键名时用 `cache:库名:表名:#id`。设计和限制见 `docs/design/zero-intrusion.md`。
 
 ## 技术栈
 

@@ -89,6 +89,8 @@ public class CanalCacheSyncService {
     private final CacheNamespacePurger namespacePurger;
     private final CdcHeartbeatMonitor heartbeat;
     private final PrimaryKeySink primaryKeys;
+    private final PlainKeyRules plainRules;
+    private final DelayedDeleter deleteAgain;
 
     private final Counter processedCounter;
     private final Counter failedCounter;
@@ -96,6 +98,7 @@ public class CanalCacheSyncService {
     private final Counter updatedCounter;
     private final Counter purgedCounter;
     private final Counter refreshFallbackCounter;
+    private final Counter deadLetterPurgedCounter;
     private final Timer batchProcessingTimer;
     private final Timer invalidationLagTimer;
 
@@ -164,7 +167,6 @@ public class CanalCacheSyncService {
                 namespacePurger, heartbeat, PrimaryKeySink.none());
     }
 
-    @Autowired
     public CanalCacheSyncService(
             CanalConnectorWrapper canalConnector,
             BinlogParser binlogParser,
@@ -180,7 +182,32 @@ public class CanalCacheSyncService {
             CacheNamespacePurger namespacePurger,
             CdcHeartbeatMonitor heartbeat,
             PrimaryKeySink primaryKeys) {
+        this(canalConnector, binlogParser, flatMessageBinlogParser, cacheAnnotationProcessor, versionController,
+                bigKeyDetector, redisTemplate, objectMapper, meterRegistry, traceCollector, deadLetterStore,
+                namespacePurger, heartbeat, primaryKeys, PlainKeyRules.none(), DelayedDeleter.disabled());
+    }
+
+    @Autowired
+    public CanalCacheSyncService(
+            CanalConnectorWrapper canalConnector,
+            BinlogParser binlogParser,
+            FlatMessageBinlogParser flatMessageBinlogParser,
+            CacheGroups cacheAnnotationProcessor,
+            VersionControllerWithLua versionController,
+            BigKeyDetector bigKeyDetector,
+            RedisTemplate<String, String> redisTemplate,
+            ObjectMapper objectMapper,
+            MeterRegistry meterRegistry,
+            TraceCollector traceCollector,
+            DeadLetterStore deadLetterStore,
+            CacheNamespacePurger namespacePurger,
+            CdcHeartbeatMonitor heartbeat,
+            PrimaryKeySink primaryKeys,
+            PlainKeyRules plainRules,
+            DelayedDeleter deleteAgain) {
         this.primaryKeys = primaryKeys;
+        this.plainRules = plainRules;
+        this.deleteAgain = deleteAgain;
         this.canalConnector = canalConnector;
         this.binlogParser = binlogParser;
         this.flatMessageBinlogParser = flatMessageBinlogParser;
@@ -217,6 +244,9 @@ public class CanalCacheSyncService {
         this.refreshFallbackCounter = Counter.builder("canal.cache.refresh.fallback")
                 .description("Refreshes that fell back to delete because row data could not be converted")
                 .register(meterRegistry);
+        this.deadLetterPurgedCounter = Counter.builder("canal.cache.dead_letter_purged")
+                .description("Cache keys removed because an event of their table was dead-lettered")
+                .register(meterRegistry);
         this.batchProcessingTimer = Timer.builder("canal.batch.processing.time")
                 .description("Time to process a batch of binlog events")
                 .register(meterRegistry);
@@ -228,6 +258,14 @@ public class CanalCacheSyncService {
 
     @PostConstruct
     public void start() {
+        // FlatMessage 的行事件里没有库名和主键标记，零入侵规则拼不出键（docs/design/zero-intrusion.md 第 5 节）。
+        if (!plainRules.isEmpty() && canalConnector.isFlatMessageMode()) {
+            throw new IllegalStateException(PlainKeyRules.PROPERTY + " needs canal.mq.kafka.flat-message=false");
+        }
+        if (!plainRules.isEmpty()) {
+            log.info("Plain cache rules (zero-intrusion): {}, second delete after {} ms",
+                    plainRules.views(), deleteAgain.delayMs());
+        }
         running = true;
         int consumerThreads = Math.max(1, canalConnector.getConsumerThreadCount());
         AtomicInteger consumerNo = new AtomicInteger(1);
@@ -313,7 +351,8 @@ public class CanalCacheSyncService {
      *
      * <p>只有能确定无法处理的事件会被收集为死信并跳过；Redis 等外部故障照常抛出，由外层整批回滚重试。</p>
      */
-    private List<DeadLetter> processEvents(List<BinlogEvent> events, List<BinlogEvent> heartbeats) {
+    private List<DeadLetter> processEvents(List<BinlogEvent> events, List<BinlogEvent> heartbeats,
+                                           Set<TableRef> deadLetteredTables) {
         List<DeadLetter> deadLetters = new ArrayList<>();
         for (BinlogEvent event : events) {
             if (heartbeat.isHeartbeat(event)) {
@@ -328,10 +367,14 @@ public class CanalCacheSyncService {
                 }
             } catch (UnprocessableEventException e) {
                 deadLetters.add(DeadLetter.of(event, e));
+                deadLetteredTables.add(new TableRef(event.getDatabaseName(), event.getTableName()));
             }
         }
         return deadLetters;
     }
+
+    /** 进了死信的事件所在的表；database 为 null 时（FlatMessage）按表名找分组。 */
+    record TableRef(String database, String table) { }
 
     /**
      * 只有解析和处理全部成功才确认本批；被正常过滤的消息也需要确认。
@@ -346,6 +389,7 @@ public class CanalCacheSyncService {
         }
         List<BinlogEvent> events = new ArrayList<>();
         List<DeadLetter> deadLetters = new ArrayList<>();
+        Set<TableRef> deadLetteredTables = new LinkedHashSet<>();
         List<BinlogEvent> heartbeats = new ArrayList<>();
         List<String> eventCodes = new ArrayList<>();
         long fetchCostNs = 0L;
@@ -360,7 +404,7 @@ public class CanalCacheSyncService {
                 return false;
             }
             long tParseStart = System.nanoTime();
-            List<BinlogEvent> parsed = parseFlatMessages(flatMessages, deadLetters);
+            List<BinlogEvent> parsed = parseFlatMessages(flatMessages, deadLetters, deadLetteredTables);
             long parseCostNs = System.nanoTime() - tParseStart;
             for (BinlogEvent event : parsed) {
                 event.setFetchCostNs(fetchCostNs);
@@ -378,7 +422,7 @@ public class CanalCacheSyncService {
             }
             for (KafkaCanalRecord record : records) {
                 long tParseStart = System.nanoTime();
-                List<BinlogEvent> parsed = parseRecord(record, deadLetters);
+                List<BinlogEvent> parsed = parseRecord(record, deadLetters, deadLetteredTables);
                 long parseCostNs = System.nanoTime() - tParseStart;
                 for (BinlogEvent event : parsed) {
                     event.setKafkaPartition(record.partition());
@@ -391,7 +435,7 @@ public class CanalCacheSyncService {
             }
         }
 
-        deadLetters.addAll(batchProcessingTimer.record(() -> processEvents(events, heartbeats)));
+        deadLetters.addAll(batchProcessingTimer.record(() -> processEvents(events, heartbeats, deadLetteredTables)));
 
         for (BinlogEvent event : events) {
             String code = extractEventCode(event);
@@ -400,6 +444,8 @@ public class CanalCacheSyncService {
             }
         }
 
+        // 先清缓存再写死信：清理失败时整批回滚，死信还没写，重试不会重复写。
+        purgeDeadLetteredTables(deadLetteredTables);
         deadLetterStore.recordAll(deadLetters);
         // 心跳序列与本批一起推进：确认前检查是否跳号，Redis 出错时整批回滚，不会漏检也不会误报。
         heartbeat.checkContinuity(heartbeats);
@@ -416,7 +462,8 @@ public class CanalCacheSyncService {
     }
 
     /** 逐个 Entry 解析；损坏的 Entry 进入死信，同一条 Kafka 消息中的其他 Entry 照常处理。 */
-    private List<BinlogEvent> parseRecord(KafkaCanalRecord record, List<DeadLetter> deadLetters) {
+    private List<BinlogEvent> parseRecord(KafkaCanalRecord record, List<DeadLetter> deadLetters,
+                                          Set<TableRef> deadLetteredTables) {
         List<BinlogEvent> events = new ArrayList<>();
         List<Entry> entries = record.message().getEntries();
         for (int index = 0; index < entries.size(); index++) {
@@ -427,12 +474,14 @@ public class CanalCacheSyncService {
                 deadLetters.add(new DeadLetter(e.getReason().name(), e.getMessage(), entry.getHeader().getTableName(),
                         null, record.partition(), record.offset(), entry.getHeader().getLogfileName(),
                         entry.getHeader().getLogfileOffset(), null, null));
+                deadLetteredTables.add(new TableRef(entry.getHeader().getSchemaName(), entry.getHeader().getTableName()));
             }
         }
         return events;
     }
 
-    private List<BinlogEvent> parseFlatMessages(List<FlatMessage> flatMessages, List<DeadLetter> deadLetters) {
+    private List<BinlogEvent> parseFlatMessages(List<FlatMessage> flatMessages, List<DeadLetter> deadLetters,
+                                                Set<TableRef> deadLetteredTables) {
         List<BinlogEvent> events = new ArrayList<>();
         for (FlatMessage message : flatMessages) {
             try {
@@ -440,9 +489,34 @@ public class CanalCacheSyncService {
             } catch (UnprocessableEventException e) {
                 deadLetters.add(new DeadLetter(e.getReason().name(), e.getMessage(), message.getTable(),
                         message.getType(), null, null, null, null, null, null));
+                deadLetteredTables.add(new TableRef(message.getDatabase(), message.getTable()));
             }
         }
         return events;
+    }
+
+    /**
+     * 进了死信的事件没删掉缓存，而且不知道是哪个键，只能把这张表的缓存整段清掉：Starter 分组整组清，
+     * 零入侵规则按前缀清（docs/design/zero-intrusion.md 第 4 节）。以前进死信只记录，旧值要留到过期。
+     */
+    private void purgeDeadLetteredTables(Set<TableRef> tables) {
+        for (TableRef ref : tables) {
+            if (ref.table() == null) {
+                continue;
+            }
+            AutoCacheConfig config = cacheAnnotationProcessor.getConfig(ref.database(), ref.table());
+            List<String> prefixes = plainRules.prefixes(ref.database(), ref.table());
+            if (config == null && prefixes.isEmpty()) {
+                continue;
+            }
+            long purged = config == null ? 0 : namespacePurger.purge(config.getTable(), config);
+            for (String prefix : prefixes) {
+                purged += namespacePurger.purgePrefix(prefix);
+            }
+            deadLetterPurgedCounter.increment(purged);
+            log.warn("Purged {} cache keys of {}.{} because an event of the table was dead-lettered",
+                    purged, ref.database(), ref.table());
+        }
     }
 
     public SyncStatus getStatus() {
@@ -464,19 +538,36 @@ public class CanalCacheSyncService {
      * 处理一条行级变更事件。public 供集成测试和补偿场景直接调用。
      */
     public void handleEvent(BinlogEvent event) {
-        String tableName = event.getTableName();
-
         // Canal 可能捕获多个库，按 库名.表名 匹配，避免别的库里同名的表误删缓存（设计文档第 6.6 节）。
-        AutoCacheConfig config = cacheAnnotationProcessor.getConfig(event.getDatabaseName(), tableName);
-        if (config == null) {
+        AutoCacheConfig config = cacheAnnotationProcessor.getConfig(event.getDatabaseName(), event.getTableName());
+        // 零入侵规则：业务自己读写缓存，只登记了键名（docs/design/zero-intrusion.md）。拼不出键时抛出，事件进死信。
+        Set<String> plainKeys = plainRules.keysFor(event);
+        if (config == null && plainKeys.isEmpty()) {
             return;
         }
+        if (config != null && !invalidateGroup(config, event)) {
+            return;
+        }
+        if (!plainKeys.isEmpty()) {
+            Long deleted = redisTemplate.delete(plainKeys);
+            deletedCounter.increment(deleted == null ? 0 : deleted);
+            deleteAgain.schedule(plainKeys);
+        }
+        processedCounter.increment();
+        if (event.getEventTimestamp() > 0) {
+            invalidationLagTimer.record(Duration.ofMillis(
+                    Math.max(0, System.currentTimeMillis() - event.getEventTimestamp())));
+        }
+    }
 
+    /** Starter 分组：按策略处理主键缓存，再删二级索引缓存。事件里没有可用的行数据时返回 false。 */
+    private boolean invalidateGroup(AutoCacheConfig config, BinlogEvent event) {
+        String tableName = event.getTableName();
         Map<String, Object> targetData = resolveTargetData(event);
         if (targetData == null) {
             // 该事件类型无可用数据
             log.warn("No data available for event type: {}", event.getEventType());
-            return;
+            return false;
         }
 
         // 拿到配置的主键，根据主键得到数据中的具体的数据。
@@ -499,11 +590,7 @@ public class CanalCacheSyncService {
         String cacheKey = config.buildCacheKeySimple(idValue);
         executeStrategy(config, event, cacheKey, partialImage ? null : targetData);
         invalidateIndexKeys(config, event);
-        processedCounter.increment();
-        if (event.getEventTimestamp() > 0) {
-            invalidationLagTimer.record(Duration.ofMillis(
-                    Math.max(0, System.currentTimeMillis() - event.getEventTimestamp())));
-        }
+        return true;
     }
 
     /**
@@ -550,11 +637,21 @@ public class CanalCacheSyncService {
         if (!PURGE_DDL_TYPES.contains(event.getEventType())) {
             return;
         }
-        for (AutoCacheConfig config : registeredGroupsIn(event)) {
+        List<TableRef> tables = tablesNamedIn(event);
+        for (AutoCacheConfig config : registeredGroupsIn(tables)) {
             String group = config.getDatabase() + "." + config.getTable();
             long purged = namespacePurger.purge(config.getTable(), config);
             purgedCounter.increment(purged);
             log.info("Purged {} cache keys of {} after {}: {}", purged, group,
+                    event.getEventType(), event.getDdlSql());
+        }
+        // 零入侵规则没有分组，按每条键名的前缀清，不限类型（docs/design/zero-intrusion.md 第 4 节）。
+        Set<String> prefixes = new LinkedHashSet<>();
+        tables.forEach(ref -> prefixes.addAll(plainRules.prefixes(ref.database(), ref.table())));
+        for (String prefix : prefixes) {
+            long purged = namespacePurger.purgePrefix(prefix);
+            purgedCounter.increment(purged);
+            log.info("Purged {} cache keys under {} after {}: {}", purged, prefix,
                     event.getEventType(), event.getDdlSql());
         }
     }
@@ -564,9 +661,9 @@ public class CanalCacheSyncService {
      * 把已注册表改走（含 gh-ost/pt-osc 的 RENAME a TO a_old, a_new TO a）时事件表名不是它；DROP 也可一次删多张表。
      * 因此再从 SQL 中找出所有标识符。分组按 库名.表名 匹配：库名取事件所在的库，以及 SQL 里出现的库名
      * （如 RENAME TABLE demo_db.users TO other_db.users_old），所以别的库里同名的表被清空时不会清这边的缓存。
-     * 多清只多一次回源，漏清会留下旧缓存，所以拿不准时宁可多清。
+     * 多清只多一次回源，漏清会留下旧缓存，所以拿不准时宁可多清。零入侵规则也按这里找出的 库名.表名 匹配。
      */
-    private Collection<AutoCacheConfig> registeredGroupsIn(BinlogEvent event) {
+    private List<TableRef> tablesNamedIn(BinlogEvent event) {
         Set<String> names = new LinkedHashSet<>();
         names.add(event.getTableName());
         if (event.getDdlSql() != null) {
@@ -580,13 +677,21 @@ public class CanalCacheSyncService {
         names.remove(null);
         Set<String> databases = new LinkedHashSet<>(names);
         databases.add(event.getDatabaseName());
-        Map<String, AutoCacheConfig> groups = new LinkedHashMap<>();
+        List<TableRef> tables = new ArrayList<>();
         for (String database : databases) {
             for (String table : names) {
-                AutoCacheConfig config = cacheAnnotationProcessor.getConfig(database, table);
-                if (config != null) {
-                    groups.putIfAbsent(config.getDatabase() + "." + config.getTable(), config);
-                }
+                tables.add(new TableRef(database, table));
+            }
+        }
+        return tables;
+    }
+
+    private Collection<AutoCacheConfig> registeredGroupsIn(List<TableRef> tables) {
+        Map<String, AutoCacheConfig> groups = new LinkedHashMap<>();
+        for (TableRef ref : tables) {
+            AutoCacheConfig config = cacheAnnotationProcessor.getConfig(ref.database(), ref.table());
+            if (config != null) {
+                groups.putIfAbsent(config.getDatabase() + "." + config.getTable(), config);
             }
         }
         return groups.values();
